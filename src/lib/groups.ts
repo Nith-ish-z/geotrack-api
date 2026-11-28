@@ -242,5 +242,8 @@ export async function loadGroupView(viewer: UserDoc) {
     members: members.map(member =>
       serializeMember(member, viewer._id, group?.creatorId ?? null, now),
     ),
+    // Phone clocks drift (a minute is common); the app measures "seconds
+    // ago" against this instead of its own clock.
+    serverTime: now,
   };
 }

@@ -18,7 +18,13 @@ export const POST = authed(async (request, { user }) => {
 
   await users.updateOne(
     { _id: user._id },
-    { $set: { lastActiveAt: active ? now : null } },
+    // An open app is a phone that is reporting in, so its heartbeat also
+    // counts as hearing from it (keeps the "live" dot steady between pings).
+    {
+      $set: active
+        ? { lastActiveAt: now, lastHeardAt: now }
+        : { lastActiveAt: null },
+    },
   );
   if (!active || !user.groupId) {
     return NextResponse.json({ ok: true, pushed: 0 });

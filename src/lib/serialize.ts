@@ -1,5 +1,5 @@
 import { ObjectId } from 'mongodb';
-import { ACTIVE_WINDOW_MS, config } from './config';
+import { ACTIVE_WINDOW_MS, config, IN_APP_WINDOW_MS } from './config';
 import { GroupDoc, LocationMode, Preferences, UserDoc } from './db';
 
 const PAUSE_DURATIONS_MS: Record<Exclude<LocationMode, 'share'>, number> = {
@@ -84,6 +84,13 @@ export function serializeMember(
     (screenShared &&
       status?.screenOn === true &&
       now.getTime() - lastHeardAt < ACTIVE_WINDOW_MS);
+  // The app is open in the foreground: its heartbeat (every 10 s, every 30 s
+  // on older builds) is recent. Cleared as soon as the app goes to the
+  // background. Your own row is always in the app: you are looking at it.
+  const inApp =
+    isSelf ||
+    (!!member.lastActiveAt &&
+      now.getTime() - member.lastActiveAt.getTime() < IN_APP_WINDOW_MS);
 
   return {
     id: member._id.toHexString(),
@@ -92,6 +99,7 @@ export function serializeMember(
     isSelf,
     isCreator: !!creatorId && member._id.equals(creatorId),
     active,
+    inApp,
     lastSeenAt: lastHeardAt ? new Date(lastHeardAt) : null,
     battery: isSelf || prefs.shareBattery ? (status?.battery ?? null) : null,
     charging: isSelf || prefs.shareBattery ? (status?.charging ?? null) : null,

@@ -72,5 +72,10 @@ export const config = {
  * expires for phones that stopped answering.
  */
 export const ACTIVE_WINDOW_MS = 60 * 1000;
+/**
+ * A member counts as "in the app" while its foreground heartbeat is at most
+ * this old. Newer apps beat every 10 s, older ones every 30 s.
+ */
+export const IN_APP_WINDOW_MS = 40 * 1000;
 /** Avatar upload limit, measured on the base64 text. */
 export const AVATAR_MAX_BASE64_LENGTH = 200_000;
