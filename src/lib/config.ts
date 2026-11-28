@@ -51,7 +51,7 @@ export const config = {
   },
   /** Minimum gap between "send your status" pushes to one group. */
   get livePushIntervalMs() {
-    return numberFrom('LIVE_PUSH_INTERVAL_SECONDS', 30) * 1000;
+    return numberFrom('LIVE_PUSH_INTERVAL_SECONDS', 20) * 1000;
   },
   get firebaseServiceAccount() {
     return process.env.FIREBASE_SERVICE_ACCOUNT || null;

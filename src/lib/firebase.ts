@@ -38,12 +38,31 @@ const DEAD_TOKEN_CODES = new Set([
 ]);
 
 /**
- * Sends a silent data push asking each device to upload its current status.
- * Tokens FCM reports as dead are removed from their users.
+ * Sends a silent data push asking each device to upload its current status
+ * live, for about a minute. Tokens FCM reports as dead are removed.
  */
-export async function sendStatusRequest(
+export function sendStatusRequest(
   tokens: string[],
   reason: StatusRequestReason,
+): Promise<PushResult> {
+  return sendDataPush(tokens, { type: 'STATUS_REQUEST', reason });
+}
+
+/**
+ * Tells devices nobody is watching any more, so they end their live session
+ * and its notification right away instead of when it times out.
+ */
+export function sendStatusStop(tokens: string[]): Promise<PushResult> {
+  return sendDataPush(tokens, { type: 'STATUS_STOP' });
+}
+
+// A status push is only useful right away; a late one would wake a phone
+// for nothing.
+const PUSH_TTL_MS = 60 * 1000;
+
+async function sendDataPush(
+  tokens: string[],
+  data: Record<string, string>,
 ): Promise<PushResult> {
   const app = getFirebaseApp();
   if (!app) {
@@ -58,9 +77,9 @@ export async function sendStatusRequest(
     const batch = tokens.slice(start, start + FCM_BATCH_SIZE);
     const response = await getMessaging(app).sendEachForMulticast({
       tokens: batch,
-      data: { type: 'STATUS_REQUEST', reason },
+      data,
       // High priority so Android wakes the app even when it's in Doze.
-      android: { priority: 'high', ttl: 5 * 60 * 1000 },
+      android: { priority: 'high', ttl: PUSH_TTL_MS },
       apns: {
         headers: { 'apns-priority': '5', 'apns-push-type': 'background' },
         payload: { aps: { contentAvailable: true } },
