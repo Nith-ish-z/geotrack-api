@@ -6,10 +6,37 @@
 //   SMOKE_BASE_URL=http://localhost:3000 SMOKE_MONGODB_URI=mongodb://... npm run test:smoke
 // (plus SMOKE_MONGODB_DB if that server is not using the default database name)
 // The target must use the dev settings from local-server.mjs.
+// The trigger log lives in Postgres. Set POSTGRES_URL (or SMOKE_POSTGRES_URL)
+// to also run its checks against that database; without one they are skipped
+// and the server simply doesn't store the log.
 import assert from 'node:assert/strict';
 import { SignJWT } from 'jose';
 import { MongoClient, ObjectId } from 'mongodb';
+import pg from 'pg';
 import { DEV_ENV, startLocalServer, waitUntilReady } from './local-server.mjs';
+
+// Postgres for the trigger log. A URL given only as SMOKE_POSTGRES_URL is
+// passed through as POSTGRES_URL so a server started by this script sees it too.
+const postgresUrl =
+  process.env.POSTGRES_URL || process.env.SMOKE_POSTGRES_URL || null;
+if (!process.env.POSTGRES_URL && process.env.SMOKE_POSTGRES_URL) {
+  process.env.POSTGRES_URL = process.env.SMOKE_POSTGRES_URL;
+}
+
+function createLogPool(url) {
+  const parsed = new URL(url);
+  const sslmode = parsed.searchParams.get('sslmode');
+  parsed.searchParams.delete('sslmode');
+  return new pg.Pool({
+    connectionString: parsed.toString(),
+    ssl:
+      sslmode && sslmode !== 'disable'
+        ? { rejectUnauthorized: false }
+        : undefined,
+  });
+}
+
+const logDb = postgresUrl ? createLogPool(postgresUrl) : null;
 
 const server = process.env.SMOKE_BASE_URL
   ? {
@@ -488,6 +515,83 @@ test('a device registers for live pushes, one account per device', async () => {
   assert.equal(live.body.pushed, 0);
 });
 
+if (logDb) {
+  test('a live trigger is logged and shown by GET /log', async () => {
+    const row = (
+      await logDb.query(
+        `SELECT line, responded FROM trigger_logs
+          WHERE triggerer_name = 'Admin'
+          ORDER BY requested_at DESC, id DESC LIMIT 1`,
+      )
+    ).rows[0];
+    assert.ok(row, 'the trigger is logged');
+    assert.equal(row.responded, false);
+    assert.match(
+      row.line,
+      /^\[\d{2}\.\d{2}\.\d{4} : \d{2}\.\d{2}(AM|PM)\] TRIGGERER Admin; STATUS : REACHED \[\]\; RESPONSE : false$/,
+    );
+
+    const response = await fetch(`${server.baseUrl}/log`);
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.ok(body.includes(row.line), `/log shows the line:\n${body}`);
+
+    const json = await fetch(
+      `${server.baseUrl}/log?format=json&limit=5`,
+    ).then(result => result.json());
+    assert.ok(json.count <= 5);
+    assert.ok(json.lines.includes(row.line));
+  });
+
+  test('a target status upload marks the trigger responded', async () => {
+    const bobId = new ObjectId(bob.id);
+    const groupId = (await users.findOne({ _id: bobId })).groupId;
+    const inserted = await logDb.query(
+      `INSERT INTO trigger_logs
+         (group_id, requested_at, triggerer_name, reached, responded, targets, line)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING id`,
+      [
+        groupId.toHexString(),
+        new Date(),
+        'Admin',
+        ['Bob'],
+        false,
+        JSON.stringify([
+          {
+            userId: bobId.toHexString(),
+            name: 'Bob',
+            accepted: true,
+            messageId: 'projects/test/messages/1',
+            errorCode: null,
+            respondedAt: null,
+          },
+        ]),
+        '[01.01.2027 : 01.00PM] TRIGGERER Admin; STATUS : REACHED [Bob]; RESPONSE : false',
+      ],
+    );
+    const id = inserted.rows[0].id;
+    try {
+      const upload = await bob.call('POST', '/api/me/status', { alive: true });
+      assert.equal(upload.status, 200, JSON.stringify(upload.body));
+      const updated = (
+        await logDb.query(
+          'SELECT responded, targets, line FROM trigger_logs WHERE id = $1',
+          [id],
+        )
+      ).rows[0];
+      assert.equal(updated.responded, true);
+      assert.ok(updated.targets[0].respondedAt, 'response time is stored');
+      assert.match(updated.line, /RESPONSE : true$/);
+      assert.match(updated.line, /TRIGGERER Admin; STATUS : REACHED \[Bob\];/);
+    } finally {
+      await logDb.query('DELETE FROM trigger_logs WHERE id = $1', [id]);
+    }
+  });
+} else {
+  console.log('  skip  trigger log checks (set POSTGRES_URL to run them)');
+}
+
 test('only the creator can remove a member', async () => {
   const byMember = await bob.call('DELETE', `/api/group/members/${cara.id}`);
   assert.equal(byMember.status, 403);
@@ -566,6 +670,9 @@ try {
   }
 } finally {
   await mongo.close();
+  if (logDb) {
+    await logDb.end();
+  }
   await server.stop();
 }
 console.log(`\n${tests.length - failed}/${tests.length} passed`);

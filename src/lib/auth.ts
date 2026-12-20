@@ -16,19 +16,23 @@ const secretKey = () => new TextEncoder().encode(config.jwtSecret);
 export interface IssuedToken {
   token: string;
   jti: string;
-  expiresAt: Date;
+  /** Null for a permanent token (JWT_EXPIRES_DAYS=0). */
+  expiresAt: Date | null;
 }
 
 async function signToken(userId: ObjectId): Promise<IssuedToken> {
   const jti = randomUUID();
-  const expiresAt = new Date(Date.now() + config.tokenTtlMs);
-  const token = await new SignJWT({})
+  const ttlMs = config.tokenTtlMs;
+  const expiresAt = ttlMs === null ? null : new Date(Date.now() + ttlMs);
+  const jwt = new SignJWT({})
     .setProtectedHeader({ alg: 'HS256' })
     .setSubject(userId.toHexString())
     .setJti(jti)
-    .setIssuedAt()
-    .setExpirationTime(expiresAt)
-    .sign(secretKey());
+    .setIssuedAt();
+  if (expiresAt) {
+    jwt.setExpirationTime(expiresAt);
+  }
+  const token = await jwt.sign(secretKey());
   return { token, jti, expiresAt };
 }
 
@@ -91,7 +95,7 @@ export async function authenticate(request: NextRequest): Promise<AuthContext> {
   }
 
   const { sub, jti, exp } = payload;
-  if (!sub || !jti || !exp || !ObjectId.isValid(sub)) {
+  if (!sub || !jti || !ObjectId.isValid(sub)) {
     throw unauthorized('INVALID_TOKEN', 'Authorization token is invalid');
   }
 
@@ -116,7 +120,7 @@ export async function authenticate(request: NextRequest): Promise<AuthContext> {
   if (!expired || isPrevious) {
     return { user, renewed: null };
   }
-  if (exp * 1000 + config.tokenRenewGraceMs < now) {
+  if (typeof exp !== 'number' || exp * 1000 + config.tokenRenewGraceMs < now) {
     throw unauthorized('TOKEN_EXPIRED', 'Session expired, log in again');
   }
 
@@ -153,10 +157,12 @@ export function authed<C>(
       const response = await handler(request, auth, context);
       if (auth.renewed) {
         response.headers.set(RENEWED_TOKEN_HEADER, auth.renewed.token);
-        response.headers.set(
-          'x-auth-token-expires',
-          auth.renewed.expiresAt.toISOString(),
-        );
+        if (auth.renewed.expiresAt) {
+          response.headers.set(
+            'x-auth-token-expires',
+            auth.renewed.expiresAt.toISOString(),
+          );
+        }
       }
       return response;
     } catch (error) {

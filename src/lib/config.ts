@@ -6,14 +6,19 @@ function required(name: string): string {
   return value;
 }
 
-function numberFrom(name: string, fallback: number): number {
+function numberFrom(
+  name: string,
+  fallback: number,
+  { allowZero = false }: { allowZero?: boolean } = {},
+): number {
   const raw = process.env[name];
   if (!raw) {
     return fallback;
   }
   const value = Number(raw);
-  if (!Number.isFinite(value) || value <= 0) {
-    throw new Error(`Environment variable ${name} must be a positive number`);
+  if (!Number.isFinite(value) || value < 0 || (!allowZero && value <= 0)) {
+    const kind = allowZero ? 'a non-negative' : 'a positive';
+    throw new Error(`Environment variable ${name} must be ${kind} number`);
   }
   return value;
 }
@@ -35,9 +40,14 @@ export const config = {
     }
     return secret;
   },
-  /** How long an issued token is valid. */
-  get tokenTtlMs() {
-    return numberFrom('JWT_EXPIRES_DAYS', 7) * DAY_MS;
+  /**
+   * How long an issued token is valid. 0 (default) makes it permanent: the
+   * token never expires; the stored session still ends it on logout or on a
+   * fresh login elsewhere.
+   */
+  get tokenTtlMs(): number | null {
+    const days = numberFrom('JWT_EXPIRES_DAYS', 0, { allowZero: true });
+    return days === 0 ? null : days * DAY_MS;
   },
   /** How long after expiry a token can still be swapped for a new one. */
   get tokenRenewGraceMs() {
@@ -55,6 +65,25 @@ export const config = {
   },
   get firebaseServiceAccount() {
     return process.env.FIREBASE_SERVICE_ACCOUNT || null;
+  },
+  /** Timezone used to stamp trigger log lines, e.g. "Asia/Kolkata". */
+  get triggerLogTimeZone() {
+    return process.env.TRIGGER_LOG_TIMEZONE || 'UTC';
+  },
+  /** Optional path to also append trigger log lines to a file (local runs). */
+  get triggerLogFile() {
+    return process.env.TRIGGER_LOG_FILE || null;
+  },
+  /**
+   * Postgres connection string for the trigger log. Without it the log still
+   * prints to the server output, but /log has nothing to read.
+   */
+  get postgresUrl() {
+    return process.env.POSTGRES_URL || process.env.DATABASE_URL || null;
+  },
+  /** Optional shared secret for GET /log; when set, ?token= must match it. */
+  get logToken() {
+    return process.env.LOG_TOKEN || null;
   },
   /**
    * The one login code every phone number accepts until an SMS provider is

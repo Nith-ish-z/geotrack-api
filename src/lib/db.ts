@@ -40,7 +40,8 @@ export interface DeviceStatus {
 export interface Session {
   /** ID of the one token currently valid for this user. */
   jti: string;
-  expiresAt: Date;
+  /** Null when the token never expires (permanent). */
+  expiresAt: Date | null;
   /**
    * The token replaced by the last renewal, honoured briefly so requests that
    * were already in flight don't get logged out.

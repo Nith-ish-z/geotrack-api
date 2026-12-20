@@ -3,6 +3,7 @@ import { authed } from '@/lib/auth';
 import { getDb, UserDoc } from '@/lib/db';
 import { parseBody } from '@/lib/http';
 import { statusSchema } from '@/lib/schemas';
+import { markTriggerResponse } from '@/lib/triggerLog';
 
 /**
  * Device status upload: battery, charging, sound mode, screen state, location.
@@ -43,5 +44,10 @@ export const POST = authed(async (request, { user }) => {
 
   const { users } = await getDb();
   await users.updateOne({ _id: user._id }, { $set: update });
+  // A trigger FCM accepted counts as answered once this device reports in
+  // within the response window.
+  await markTriggerResponse(user._id, now).catch(error =>
+    console.error('Could not mark trigger response', error),
+  );
   return NextResponse.json({ ok: true, changed, receivedAt: now });
 });

@@ -3,9 +3,10 @@ import { ObjectId } from 'mongodb';
 import { authed } from '@/lib/auth';
 import { config, IN_APP_WINDOW_MS } from '@/lib/config';
 import { getDb } from '@/lib/db';
-import { sendStatusRequest, sendStatusStop } from '@/lib/firebase';
+import { sendStatusRequest, sendStatusStop, PushResult, PushTarget } from '@/lib/firebase';
 import { parseBody } from '@/lib/http';
 import { presenceSchema } from '@/lib/schemas';
+import { logStatusTrigger } from '@/lib/triggerLog';
 
 /**
  * Even a fresh app open waits this long after the last push to the group, so
@@ -68,24 +69,54 @@ export const POST = authed(async (request, { user }) => {
     return NextResponse.json({ ok: true, pushed: 0 });
   }
 
-  const tokens = await tokensOf(claim.memberIds, user._id);
-  const result =
-    tokens.length > 0
-      ? await sendStatusRequest(tokens, 'live')
-      : { sent: 0, failed: 0, skipped: false };
+  const targets = await targetsOf(claim.memberIds, user._id);
+  let result: PushResult = { sent: 0, failed: 0, skipped: false, results: [] };
+  if (targets.length > 0) {
+    try {
+      result = await sendStatusRequest(targets, 'live');
+    } catch (error) {
+      // A push failure must not fail the heartbeat itself; record it instead.
+      console.error('Status request push failed', error);
+      result = {
+        sent: 0,
+        failed: targets.length,
+        skipped: false,
+        results: targets.map(target => ({
+          userId: target.userId,
+          name: target.name,
+          accepted: false,
+          messageId: null,
+          errorCode: 'FCM_SEND_FAILED',
+        })),
+      };
+    }
+  }
+  await logStatusTrigger({
+    groupId: claim._id,
+    triggerer: user,
+    requestedAt: now,
+    push: result,
+  }).catch(error => console.error('Could not log status trigger', error));
   return NextResponse.json({ ok: true, pushed: result.sent });
 });
 
-/** Push tokens of the group's other members. */
-async function tokensOf(memberIds: ObjectId[], exceptId: ObjectId) {
+/** The group's other members that have a push token, for status pushes. */
+async function targetsOf(
+  memberIds: ObjectId[],
+  exceptId: ObjectId,
+): Promise<PushTarget[]> {
   const { users } = await getDb();
   const others = await users
     .find(
       { _id: { $in: memberIds, $ne: exceptId }, fcmToken: { $ne: null } },
-      { projection: { fcmToken: 1 } },
+      { projection: { fcmToken: 1, name: 1 } },
     )
     .toArray();
-  return others.map(member => member.fcmToken as string);
+  return others.map(member => ({
+    userId: member._id,
+    name: member.name.trim() || '(unnamed)',
+    token: member.fcmToken as string,
+  }));
 }
 
 /**
@@ -111,6 +142,6 @@ async function stopIfNobodyWatching(
   }
   // The next open should push at once, not wait out the old interval.
   await groups.updateOne({ _id: groupId }, { $set: { lastLivePushAt: null } });
-  const tokens = await tokensOf(group.memberIds, leaverId);
-  return tokens.length > 0 ? (await sendStatusStop(tokens)).sent : 0;
+  const targets = await targetsOf(group.memberIds, leaverId);
+  return targets.length > 0 ? (await sendStatusStop(targets)).sent : 0;
 }
