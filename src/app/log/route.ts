@@ -4,8 +4,8 @@ import { getPg, isPostgresConfigured } from '@/lib/pg';
 
 /**
  * `GET /log` — the live-trigger log, newest line first, as plain text (or
- * `?format=json`). It mirrors what the Postgres table keeps: at most the last
- * 24 hours and 2000 entries. Optional `?limit=` trims the list.
+ * `?format=json`). It mirrors what the Postgres table keeps: the newest 2000
+ * entries, however old. Optional `?limit=` trims the list.
  *
  * When LOG_TOKEN is set, the request must carry it as `?token=` or as a
  * bearer token; otherwise the endpoint is open.
@@ -23,7 +23,8 @@ export async function GET(request: Request) {
     return plain('Trigger log is not configured: set POSTGRES_URL.\n', 503);
   }
 
-  const requested = Number(url.searchParams.get('limit'));
+  const rawLimit = url.searchParams.get('limit');
+  const requested = rawLimit === null ? MAX_LINES : Number(rawLimit);
   const limit = Number.isFinite(requested)
     ? Math.min(Math.max(Math.trunc(requested), 1), MAX_LINES)
     : MAX_LINES;
@@ -32,7 +33,6 @@ export async function GET(request: Request) {
     const pool = await getPg();
     const { rows } = await pool.query<{ line: string }>(
       `SELECT line FROM trigger_logs
-        WHERE requested_at >= now() - interval '24 hours'
         ORDER BY requested_at DESC, id DESC
         LIMIT $1`,
       [limit],
@@ -45,9 +45,7 @@ export async function GET(request: Request) {
       );
     }
     return plain(
-      lines.length > 0
-        ? `${lines.join('\n')}\n`
-        : '(no triggers in the last 24 hours)\n',
+      lines.length > 0 ? `${lines.join('\n')}\n` : '(no triggers yet)\n',
       200,
     );
   } catch (error) {

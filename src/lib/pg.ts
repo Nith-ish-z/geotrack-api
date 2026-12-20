@@ -3,8 +3,8 @@ import { config } from './config';
 
 /**
  * The trigger log table. It keeps what /log shows plus the per-device detail
- * behind each line. Rows are pruned to the last 24 hours and at most
- * MAX_TRIGGER_LOG_ROWS entries, oldest first, after every insert.
+ * behind each line. Rows are pruned to the newest MAX_TRIGGER_LOG_ROWS
+ * entries, oldest first, after every insert.
  */
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS trigger_logs (

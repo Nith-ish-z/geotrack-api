@@ -541,6 +541,28 @@ if (logDb) {
     ).then(result => result.json());
     assert.ok(json.count <= 5);
     assert.ok(json.lines.includes(row.line));
+
+    // The log keeps the newest 2000 entries however old, not just 24 hours.
+    const oldLine = `[01.01.2020 : 01.00AM] TRIGGERER Old; STATUS : REACHED []; RESPONSE : false (${run})`;
+    const old = await logDb.query(
+      `INSERT INTO trigger_logs (group_id, requested_at, triggerer_name, line)
+       VALUES ($1, now() - interval '3 days', 'Old', $2)
+       RETURNING id`,
+      ['test', oldLine],
+    );
+    try {
+      const all = await fetch(`${server.baseUrl}/log?format=json`).then(
+        result => result.json(),
+      );
+      assert.ok(
+        all.lines.includes(oldLine),
+        'entries older than 24 hours are still shown',
+      );
+    } finally {
+      await logDb.query('DELETE FROM trigger_logs WHERE id = $1', [
+        old.rows[0].id,
+      ]);
+    }
   });
 
   test('a target status upload marks the trigger responded', async () => {

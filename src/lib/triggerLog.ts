@@ -100,13 +100,10 @@ async function emit(line: string): Promise<void> {
 }
 
 /**
- * Keeps only the last 24 hours and the newest MAX_ROWS entries: the oldest
- * rows go first, like a FIFO. Called after each insert.
+ * Keeps only the newest MAX_ROWS entries: the oldest rows go first, like a
+ * FIFO. Called after each insert.
  */
 async function prune(pool: Pool): Promise<void> {
-  await pool.query(
-    `DELETE FROM trigger_logs WHERE requested_at < now() - interval '24 hours'`,
-  );
   await pool.query(
     `DELETE FROM trigger_logs WHERE id IN (
        SELECT id FROM trigger_logs
