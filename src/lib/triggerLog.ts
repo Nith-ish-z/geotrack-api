@@ -1,7 +1,7 @@
 import { ObjectId } from 'mongodb';
 import { Pool } from 'pg';
 import { config } from './config';
-import { PushResult } from './firebase';
+import { PushProvider, PushResult } from './push';
 import { getPg, isPostgresConfigured } from './pg';
 
 /**
@@ -17,7 +17,8 @@ const MAX_ROWS = 2000;
 export interface TriggerLogTarget {
   userId: string;
   name: string;
-  /** FCM accepted the message for this device. */
+  provider?: PushProvider;
+  /** The push service accepted the message for this device. */
   accepted: boolean;
   messageId: string | null;
   errorCode: string | null;
@@ -34,7 +35,7 @@ interface TriggerLogRow {
   targets: TriggerLogTarget[];
 }
 
-/** `[01.01.2027 : 01.00PM]` in the configured timezone (UTC by default). */
+/** `[01.01.2027 : 01.00PM]` in the configured timezone (Asia/Kolkata by default). */
 export function formatTriggerTimestamp(date: Date): string {
   const options: Intl.DateTimeFormatOptions = {
     year: 'numeric',
@@ -123,6 +124,7 @@ export async function logStatusTrigger(input: {
   const targets: TriggerLogTarget[] = input.push.results.map(result => ({
     userId: result.userId.toHexString(),
     name: result.name,
+    provider: result.provider,
     accepted: result.accepted,
     messageId: result.messageId,
     errorCode: result.errorCode,

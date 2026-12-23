@@ -44,8 +44,10 @@ export const preferencesSchema = z
   })
   .partial();
 
-export const fcmTokenSchema = z.object({
+export const pushTokenSchema = z.object({
   token: z.string().min(1).max(4096),
+  /** FCM is the default for older app builds that only send `{ token }`. */
+  provider: z.enum(['fcm', 'hms']).default('fcm'),
 });
 
 /**

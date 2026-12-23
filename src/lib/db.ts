@@ -58,6 +58,8 @@ export interface UserDoc {
   groupId: ObjectId | null;
   session: Session | null;
   fcmToken: string | null;
+  /** Huawei Push Kit token, for Huawei phones without Google Play services. */
+  hmsToken: string | null;
   preferences: Preferences;
   status: DeviceStatus | null;
   /** Last foreground heartbeat from the app; only used to trigger pushes. */

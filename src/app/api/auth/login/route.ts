@@ -30,6 +30,7 @@ export const POST = route(async request => {
         groupId: null,
         session: null,
         fcmToken: null,
+        hmsToken: null,
         preferences: defaultPreferences,
         status: null,
         lastActiveAt: null,

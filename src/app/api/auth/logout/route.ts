@@ -7,7 +7,14 @@ export const POST = authed(async (_request, { user }) => {
   const { users } = await getDb();
   await users.updateOne(
     { _id: user._id },
-    { $set: { session: null, fcmToken: null, lastActiveAt: null } },
+    {
+      $set: {
+        session: null,
+        fcmToken: null,
+        hmsToken: null,
+        lastActiveAt: null,
+      },
+    },
   );
   return NextResponse.json({ ok: true });
 });

@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { config } from '@/lib/config';
 import { getPg, isPostgresConfigured } from '@/lib/pg';
+import { formatTriggerLine } from '@/lib/triggerLog';
 
 /**
  * `GET /log` — the live-trigger log, newest line first, as plain text (or
@@ -31,13 +32,27 @@ export async function GET(request: Request) {
 
   try {
     const pool = await getPg();
-    const { rows } = await pool.query<{ line: string }>(
-      `SELECT line FROM trigger_logs
+    const { rows } = await pool.query<{
+      requested_at: Date;
+      triggerer_name: string;
+      reached: string[];
+      responded: boolean;
+    }>(
+      `SELECT requested_at, triggerer_name, reached, responded FROM trigger_logs
         ORDER BY requested_at DESC, id DESC
         LIMIT $1`,
       [limit],
     );
-    const lines = rows.map(row => row.line);
+    // Format on read so every line, old or new, uses the current
+    // TRIGGER_LOG_TIMEZONE instead of the timezone it was stored in.
+    const lines = rows.map(row =>
+      formatTriggerLine({
+        requestedAt: row.requested_at,
+        triggererName: row.triggerer_name,
+        targets: row.reached.map(name => ({ name, accepted: true })),
+        responded: row.responded,
+      }),
+    );
     if (url.searchParams.get('format') === 'json') {
       return NextResponse.json(
         { count: lines.length, lines },

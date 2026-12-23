@@ -3,7 +3,7 @@ import { ObjectId } from 'mongodb';
 import { authed } from '@/lib/auth';
 import { config, IN_APP_WINDOW_MS } from '@/lib/config';
 import { getDb } from '@/lib/db';
-import { sendStatusRequest, sendStatusStop, PushResult, PushTarget } from '@/lib/firebase';
+import { sendStatusRequest, sendStatusStop, PushResult, PushTarget } from '@/lib/push';
 import { parseBody } from '@/lib/http';
 import { presenceSchema } from '@/lib/schemas';
 import { logStatusTrigger } from '@/lib/triggerLog';
@@ -84,9 +84,11 @@ export const POST = authed(async (request, { user }) => {
         results: targets.map(target => ({
           userId: target.userId,
           name: target.name,
+          provider: target.provider,
           accepted: false,
           messageId: null,
-          errorCode: 'FCM_SEND_FAILED',
+          errorCode:
+            target.provider === 'hms' ? 'HMS_SEND_FAILED' : 'FCM_SEND_FAILED',
         })),
       };
     }
@@ -108,15 +110,34 @@ async function targetsOf(
   const { users } = await getDb();
   const others = await users
     .find(
-      { _id: { $in: memberIds, $ne: exceptId }, fcmToken: { $ne: null } },
-      { projection: { fcmToken: 1, name: 1 } },
+      {
+        _id: { $in: memberIds, $ne: exceptId },
+        $or: [{ fcmToken: { $ne: null } }, { hmsToken: { $ne: null } }],
+      },
+      { projection: { fcmToken: 1, hmsToken: 1, name: 1 } },
     )
     .toArray();
-  return others.map(member => ({
-    userId: member._id,
-    name: member.name.trim() || '(unnamed)',
-    token: member.fcmToken as string,
-  }));
+  const targets: PushTarget[] = [];
+  for (const member of others) {
+    const name = member.name.trim() || '(unnamed)';
+    if (member.fcmToken) {
+      targets.push({
+        userId: member._id,
+        name,
+        provider: 'fcm',
+        token: member.fcmToken,
+      });
+    }
+    if (member.hmsToken) {
+      targets.push({
+        userId: member._id,
+        name,
+        provider: 'hms',
+        token: member.hmsToken,
+      });
+    }
+  }
+  return targets;
 }
 
 /**

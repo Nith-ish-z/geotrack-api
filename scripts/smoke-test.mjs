@@ -10,6 +10,7 @@
 // to also run its checks against that database; without one they are skipped
 // and the server simply doesn't store the log.
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { SignJWT } from 'jose';
 import { MongoClient, ObjectId } from 'mongodb';
 import pg from 'pg';
@@ -38,13 +39,148 @@ function createLogPool(url) {
 
 const logDb = postgresUrl ? createLogPool(postgresUrl) : null;
 
+/**
+ * Fake Huawei OAuth + Push Kit service for local runs, so HMS pushes are
+ * exercised end to end without real Huawei credentials.
+ */
+async function startMockHuawei() {
+  const state = {
+    authCalls: 0,
+    // Every messages:send request, in order, with the code the fake replied.
+    pushes: [],
+    forceExpiredOnce: false,
+  };
+  const server = http.createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) {
+      chunks.push(chunk);
+    }
+    const body = Buffer.concat(chunks).toString('utf8');
+    const json = (status, value) => {
+      response.writeHead(status, { 'content-type': 'application/json' });
+      response.end(JSON.stringify(value));
+    };
+
+    if (request.method === 'POST' && request.url === '/oauth2/token') {
+      state.authCalls++;
+      const form = new URLSearchParams(body);
+      if (
+        form.get('grant_type') !== 'client_credentials' ||
+        form.get('client_id') !== 'mock-app-id' ||
+        form.get('client_secret') !== 'mock-app-secret'
+      ) {
+        json(401, {
+          error: 'invalid_client',
+          error_description: 'bad Huawei credentials',
+        });
+        return;
+      }
+      json(200, {
+        access_token: `mock-access-${state.authCalls}`,
+        expires_in: 3600,
+      });
+      return;
+    }
+
+    const match = request.url?.match(/^\/v1\/([^/]+)\/messages:send$/);
+    if (request.method === 'POST' && match) {
+      const appId = decodeURIComponent(match[1]);
+      const authorization = request.headers.authorization ?? null;
+      let parsed;
+      try {
+        parsed = JSON.parse(body);
+      } catch {
+        json(200, { code: '80100003', msg: 'Message structure error' });
+        return;
+      }
+      const message = parsed?.message ?? {};
+      const token = Array.isArray(message.token) ? message.token[0] : null;
+      const entry = {
+        appId,
+        authorization,
+        token,
+        data: message.data ?? null,
+        urgency: message.android?.urgency ?? null,
+        ttl: message.android?.ttl ?? null,
+        responseCode: null,
+      };
+      state.pushes.push(entry);
+
+      if (state.forceExpiredOnce) {
+        state.forceExpiredOnce = false;
+        entry.responseCode = '80200003';
+        json(200, {
+          code: '80200003',
+          msg: 'Oauth Token expired',
+          requestId: `mock-${state.pushes.length}`,
+        });
+        return;
+      }
+      if (
+        !authorization ||
+        authorization !== `Bearer mock-access-${state.authCalls}`
+      ) {
+        entry.responseCode = '80200001';
+        json(200, {
+          code: '80200001',
+          msg: 'Oauth authentication error',
+          requestId: `mock-${state.pushes.length}`,
+        });
+        return;
+      }
+      if (typeof token === 'string' && token.startsWith('dead-')) {
+        entry.responseCode = '80300007';
+        json(200, {
+          code: '80300007',
+          msg: 'Invalid Token',
+          requestId: `mock-${state.pushes.length}`,
+        });
+        return;
+      }
+      entry.responseCode = '80000000';
+      json(200, {
+        code: '80000000',
+        msg: 'Success',
+        requestId: `mock-${state.pushes.length}`,
+      });
+      return;
+    }
+
+    json(404, { code: '404', msg: 'not found' });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  return {
+    state,
+    url: `http://127.0.0.1:${address.port}`,
+    close: () =>
+      new Promise((resolve, reject) => {
+        server.close(error => (error ? reject(error) : resolve()));
+        server.closeAllConnections?.();
+      }),
+  };
+}
+
+const mockHuawei = process.env.SMOKE_BASE_URL ? null : await startMockHuawei();
 const server = process.env.SMOKE_BASE_URL
   ? {
       baseUrl: process.env.SMOKE_BASE_URL,
       mongoUri: process.env.SMOKE_MONGODB_URI,
       stop: async () => {},
     }
-  : await startLocalServer({ port: 3199, stdio: 'ignore' });
+  : await startLocalServer({
+      port: 3199,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: mockHuawei
+        ? {
+            FIREBASE_SERVICE_ACCOUNT: '',
+            HUAWEI_APP_ID: 'mock-app-id',
+            HUAWEI_APP_SECRET: 'mock-app-secret',
+            HUAWEI_AUTH_URL: `${mockHuawei.url}/oauth2/token`,
+            HUAWEI_PUSH_URL: `${mockHuawei.url}/v1`,
+          }
+        : {},
+    });
 // Fresh phone numbers every run, so a reused database can't collide.
 const run = String(Date.now()).slice(-6);
 const mongo = await new MongoClient(server.mongoUri).connect();
@@ -515,6 +651,49 @@ test('a device registers for live pushes, one account per device', async () => {
   assert.equal(live.body.pushed, 0);
 });
 
+test('a Huawei phone registers an HMS token and holds one provider at a time', async () => {
+  const hmsToken = `hms-device-${run}`;
+  const fcmToken = `fcm-device-${run}`;
+  const bobId = new ObjectId(bob.id);
+  const danId = new ObjectId(dan.id);
+
+  const hms = await bob.call('PUT', '/api/me/fcm-token', {
+    token: hmsToken,
+    provider: 'hms',
+  });
+  assert.equal(hms.status, 200, JSON.stringify(hms.body));
+  let doc = await users.findOne({ _id: bobId });
+  assert.equal(doc.hmsToken, hmsToken);
+  assert.equal(doc.fcmToken, null);
+
+  // Older app builds send only { token }; they keep working as FCM.
+  const fcm = await bob.call('PUT', '/api/me/fcm-token', { token: fcmToken });
+  assert.equal(fcm.status, 200, JSON.stringify(fcm.body));
+  doc = await users.findOne({ _id: bobId });
+  assert.equal(doc.fcmToken, fcmToken);
+  assert.equal(doc.hmsToken, null, 'registering FCM clears the old HMS token');
+
+  const bad = await bob.call('PUT', '/api/me/fcm-token', {
+    token: hmsToken,
+    provider: 'apns',
+  });
+  assert.equal(bad.status, 400);
+  assert.equal(bad.body.error.code, 'INVALID_REQUEST');
+
+  // Another account logging in on the same Huawei phone takes its token over.
+  await bob.call('PUT', '/api/me/fcm-token', {
+    token: hmsToken,
+    provider: 'hms',
+  });
+  await dan.call('PUT', '/api/me/fcm-token', {
+    token: hmsToken,
+    provider: 'hms',
+  });
+  assert.equal((await users.findOne({ _id: bobId })).hmsToken, null);
+  assert.equal((await users.findOne({ _id: danId })).hmsToken, hmsToken);
+  await users.updateOne({ _id: danId }, { $set: { hmsToken: null } });
+});
+
 if (logDb) {
   test('a live trigger is logged and shown by GET /log', async () => {
     const row = (
@@ -543,20 +722,27 @@ if (logDb) {
     assert.ok(json.lines.includes(row.line));
 
     // The log keeps the newest 2000 entries however old, not just 24 hours.
-    const oldLine = `[01.01.2020 : 01.00AM] TRIGGERER Old; STATUS : REACHED []; RESPONSE : false (${run})`;
+    // /log rebuilds lines from the row columns with the current timezone, so
+    // even an old stored `line` comes back stamped in the configured zone.
+    const staleLine = `[01.01.2020 : 01.00AM] TRIGGERER Stale; STATUS : REACHED []; RESPONSE : false (${run})`;
     const old = await logDb.query(
       `INSERT INTO trigger_logs (group_id, requested_at, triggerer_name, line)
        VALUES ($1, now() - interval '3 days', 'Old', $2)
        RETURNING id`,
-      ['test', oldLine],
+      ['test', staleLine],
     );
     try {
       const all = await fetch(`${server.baseUrl}/log?format=json`).then(
         result => result.json(),
       );
-      assert.ok(
-        all.lines.includes(oldLine),
-        'entries older than 24 hours are still shown',
+      const oldEntry = all.lines.find(line =>
+        line.includes('TRIGGERER Old;'),
+      );
+      assert.ok(oldEntry, 'entries older than 24 hours are still shown');
+      assert.equal(
+        all.lines.includes(staleLine),
+        false,
+        '/log does not reuse the stored line text',
       );
     } finally {
       await logDb.query('DELETE FROM trigger_logs WHERE id = $1', [
@@ -612,6 +798,149 @@ if (logDb) {
   });
 } else {
   console.log('  skip  trigger log checks (set POSTGRES_URL to run them)');
+}
+
+if (mockHuawei) {
+  const adminGroupId = async () =>
+    (await users.findOne({ _id: new ObjectId(admin.id) })).groupId;
+
+  test('HMS pushes use Huawei Push Kit and reuse the cached OAuth token', async () => {
+    const hmsToken = `hms-ok-${run}`;
+    const saved = await bob.call('PUT', '/api/me/fcm-token', {
+      token: hmsToken,
+      provider: 'hms',
+    });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    const groupId = await adminGroupId();
+    await groups.updateOne({ _id: groupId }, { $set: { lastLivePushAt: null } });
+
+    const authBefore = mockHuawei.state.authCalls;
+    const pushStart = mockHuawei.state.pushes.length;
+    const live = await admin.call('POST', '/api/group/presence', {
+      active: true,
+    });
+    assert.equal(live.status, 200, JSON.stringify(live.body));
+    assert.equal(live.body.pushed, 1);
+    assert.equal(mockHuawei.state.authCalls, authBefore + 1);
+
+    const request = mockHuawei.state.pushes
+      .slice(pushStart)
+      .find(push => push.token === hmsToken);
+    assert.ok(request, 'the push went to the HMS token');
+    assert.equal(request.appId, 'mock-app-id');
+    assert.equal(request.authorization, `Bearer mock-access-${authBefore + 1}`);
+    assert.equal(request.responseCode, '80000000');
+    assert.deepEqual(JSON.parse(request.data), {
+      type: 'STATUS_REQUEST',
+      reason: 'live',
+    });
+    assert.equal(request.urgency, 'HIGH');
+    assert.equal(request.ttl, '60s');
+
+    // A second push reuses the OAuth token until it expires.
+    await groups.updateOne({ _id: groupId }, { $set: { lastLivePushAt: null } });
+    const authAfterFirst = mockHuawei.state.authCalls;
+    const secondPushStart = mockHuawei.state.pushes.length;
+    const second = await admin.call('POST', '/api/group/presence', {
+      active: true,
+    });
+    assert.equal(second.status, 200, JSON.stringify(second.body));
+    assert.equal(second.body.pushed, 1);
+    assert.equal(mockHuawei.state.authCalls, authAfterFirst);
+    assert.equal(mockHuawei.state.pushes.length, secondPushStart + 1);
+    assert.equal(mockHuawei.state.pushes.at(-1).token, hmsToken);
+
+    if (logDb) {
+      const row = (
+        await logDb.query(
+          `SELECT targets FROM trigger_logs
+            WHERE triggerer_name = 'Admin'
+            ORDER BY requested_at DESC, id DESC LIMIT 1`,
+        )
+      ).rows[0];
+      const target = row.targets.find(
+        item => item.name === 'Bob' && item.provider === 'hms',
+      );
+      assert.ok(target, 'trigger log records the HMS target');
+      assert.equal(target.accepted, true);
+      assert.equal(target.errorCode, null);
+      assert.ok(target.messageId, 'Huawei request id is stored');
+    }
+  });
+
+  test('an expired Huawei OAuth token is refreshed and the push retried once', async () => {
+    const hmsToken = `hms-retry-${run}`;
+    await bob.call('PUT', '/api/me/fcm-token', {
+      token: hmsToken,
+      provider: 'hms',
+    });
+    await groups.updateOne(
+      { _id: await adminGroupId() },
+      { $set: { lastLivePushAt: null } },
+    );
+
+    const authBefore = mockHuawei.state.authCalls;
+    const pushStart = mockHuawei.state.pushes.length;
+    mockHuawei.state.forceExpiredOnce = true;
+    const live = await admin.call('POST', '/api/group/presence', {
+      active: true,
+    });
+    assert.equal(live.status, 200, JSON.stringify(live.body));
+    assert.equal(live.body.pushed, 1);
+
+    const attempts = mockHuawei.state.pushes
+      .slice(pushStart)
+      .filter(push => push.token === hmsToken);
+    assert.equal(attempts.length, 2);
+    assert.deepEqual(
+      attempts.map(attempt => attempt.responseCode),
+      ['80200003', '80000000'],
+    );
+    assert.equal(mockHuawei.state.authCalls, authBefore + 1);
+    assert.equal(
+      attempts[1].authorization,
+      `Bearer mock-access-${authBefore + 1}`,
+    );
+  });
+
+  test('an HMS token Huawei rejects as invalid is cleared', async () => {
+    const deadToken = `dead-hms-${run}`;
+    await bob.call('PUT', '/api/me/fcm-token', {
+      token: deadToken,
+      provider: 'hms',
+    });
+    await groups.updateOne(
+      { _id: await adminGroupId() },
+      { $set: { lastLivePushAt: null } },
+    );
+
+    const live = await admin.call('POST', '/api/group/presence', {
+      active: true,
+    });
+    assert.equal(live.status, 200, JSON.stringify(live.body));
+    assert.equal(live.body.pushed, 0);
+    assert.equal(
+      (await users.findOne({ _id: new ObjectId(bob.id) })).hmsToken,
+      null,
+      'the invalid HMS token is removed',
+    );
+
+    if (logDb) {
+      const row = (
+        await logDb.query(
+          `SELECT targets FROM trigger_logs
+            WHERE triggerer_name = 'Admin'
+            ORDER BY requested_at DESC, id DESC LIMIT 1`,
+        )
+      ).rows[0];
+      const target = row.targets.find(
+        item => item.name === 'Bob' && item.provider === 'hms',
+      );
+      assert.ok(target);
+      assert.equal(target.accepted, false);
+      assert.equal(target.errorCode, '80300007');
+    }
+  });
 }
 
 test('only the creator can remove a member', async () => {
@@ -678,6 +1007,115 @@ test('logout ends the session', async () => {
   );
 });
 
+if (!process.env.SMOKE_BASE_URL) {
+  test('without Huawei credentials an HMS target is skipped as HMS_NOT_CONFIGURED', async () => {
+    // Boot a second server without Huawei credentials; it runs after the
+    // main server is stopped because both share this folder's Next build.
+    await server.stop();
+    const second = await startLocalServer({
+      port: 3200,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        FIREBASE_SERVICE_ACCOUNT: '',
+        HUAWEI_APP_ID: '',
+        HUAWEI_APP_SECRET: '',
+        HUAWEI_AUTH_URL: '',
+        HUAWEI_PUSH_URL: '',
+      },
+    });
+    const secondMongo = new MongoClient(second.mongoUri);
+    try {
+      await waitUntilReady(second.baseUrl);
+      await secondMongo.connect();
+      const secondUsers = secondMongo
+        .db(DEV_ENV.MONGODB_DB)
+        .collection('users');
+      const call = async (method, path, body, token) => {
+        const response = await fetch(second.baseUrl + path, {
+          method,
+          headers: {
+            'content-type': 'application/json',
+            ...(token && { authorization: `Bearer ${token}` }),
+          },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        return {
+          status: response.status,
+          body: response.headers
+            .get('content-type')
+            ?.includes('application/json')
+            ? await response.json()
+            : null,
+        };
+      };
+      const login = async (phone, name) => {
+        const result = await call('POST', '/api/auth/login', {
+          phone,
+          otp: OTP,
+        });
+        assert.equal(result.status, 200, JSON.stringify(result.body));
+        await call('PATCH', '/api/me', { name }, result.body.token);
+        return result.body.token;
+      };
+      const triggererName = `NoHmsA${run}`;
+      const tokenA = await login(`+1555${run}90`, triggererName);
+      const tokenB = await login(`+1555${run}91`, `NoHmsB${run}`);
+      const invite = await call('POST', '/api/group/invite', undefined, tokenA);
+      assert.equal(invite.status, 200, JSON.stringify(invite.body));
+      const joined = await call(
+        'POST',
+        '/api/group/join',
+        { code: invite.body.code },
+        tokenB,
+      );
+      assert.equal(joined.status, 200, JSON.stringify(joined.body));
+
+      const hmsToken = `no-creds-hms-${run}`;
+      const registered = await call(
+        'PUT',
+        '/api/me/fcm-token',
+        { token: hmsToken, provider: 'hms' },
+        tokenB,
+      );
+      assert.equal(registered.status, 200);
+      const trigger = await call(
+        'POST',
+        '/api/group/presence',
+        { active: true },
+        tokenA,
+      );
+      assert.equal(trigger.status, 200, JSON.stringify(trigger.body));
+      assert.equal(trigger.body.pushed, 0);
+
+      const userB = await secondUsers.findOne({ name: `NoHmsB${run}` });
+      assert.equal(
+        userB.hmsToken,
+        hmsToken,
+        'the token is kept for when Huawei credentials are added',
+      );
+      if (logDb) {
+        const row = (
+          await logDb.query(
+            `SELECT targets FROM trigger_logs
+              WHERE triggerer_name = $1
+              ORDER BY requested_at DESC, id DESC LIMIT 1`,
+            [triggererName],
+          )
+        ).rows[0];
+        assert.ok(row, 'the trigger is logged');
+        const target = row.targets.find(item => item.provider === 'hms');
+        assert.ok(target, 'the trigger log records the HMS target');
+        assert.equal(target.accepted, false);
+        assert.equal(target.errorCode, 'HMS_NOT_CONFIGURED');
+        assert.equal(target.messageId, null);
+      }
+    } finally {
+      await secondMongo.close();
+      await second.stop();
+    }
+  });
+}
+
 let failed = 0;
 try {
   await waitUntilReady(server.baseUrl);
@@ -696,6 +1134,7 @@ try {
     await logDb.end();
   }
   await server.stop();
+  await mockHuawei?.close();
 }
 console.log(`\n${tests.length - failed}/${tests.length} passed`);
 process.exit(failed ? 1 : 0);

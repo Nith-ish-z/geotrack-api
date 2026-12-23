@@ -66,9 +66,28 @@ export const config = {
   get firebaseServiceAccount() {
     return process.env.FIREBASE_SERVICE_ACCOUNT || null;
   },
+  /** AppGallery Connect app details for Huawei Push Kit (phones without GMS). */
+  get huaweiAppId() {
+    return process.env.HUAWEI_APP_ID || null;
+  },
+  get huaweiAppSecret() {
+    return process.env.HUAWEI_APP_SECRET || null;
+  },
+  /** Overridable for local tests; production uses Huawei's public endpoints. */
+  get huaweiAuthUrl() {
+    return (
+      process.env.HUAWEI_AUTH_URL ||
+      'https://oauth-login.cloud.huawei.com/oauth2/v3/token'
+    );
+  },
+  get huaweiPushUrl() {
+    return (
+      process.env.HUAWEI_PUSH_URL || 'https://push-api.cloud.huawei.com/v1'
+    );
+  },
   /** Timezone used to stamp trigger log lines, e.g. "Asia/Kolkata". */
   get triggerLogTimeZone() {
-    return process.env.TRIGGER_LOG_TIMEZONE || 'UTC';
+    return process.env.TRIGGER_LOG_TIMEZONE || 'Asia/Kolkata';
   },
   /** Optional path to also append trigger log lines to a file (local runs). */
   get triggerLogFile() {

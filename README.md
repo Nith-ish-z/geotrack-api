@@ -31,7 +31,9 @@ Set these in `.env.local` locally and as environment variables on Vercel.
 | `JWT_SECRET`                 | yes           | –            | Signs session tokens; 32+ random characters                                                       |
 | `JWT_EXPIRES_DAYS`           | no            | `7`          | Token lifetime                                                                                    |
 | `JWT_RENEW_GRACE_DAYS`       | no            | `30`         | How long after expiry a token can still be renewed                                                |
-| `FIREBASE_SERVICE_ACCOUNT`   | for live push | –            | Service account JSON (one line or base64); lets an open app ask the other phones for fresh status |
+| `FIREBASE_SERVICE_ACCOUNT`   | for live push | –            | Service account JSON (one line or base64); sends live-status pushes to phones with Google Play services (FCM) |
+| `HUAWEI_APP_ID`              | for HMS push  | –            | AppGallery Connect app ID (client ID); sends live-status pushes to Huawei phones without Google services (HMS Push Kit) |
+| `HUAWEI_APP_SECRET`          | for HMS push  | –            | AppGallery Connect app secret (client secret); paired with `HUAWEI_APP_ID` |
 | `STATIC_OTP`                 | no            | `1101`       | The login code every phone number accepts until an SMS provider is added                          |
 | `INVITE_CODE_TTL_SECONDS`    | no            | `120`        | Invite code lifetime                                                                              |
 | `GROUP_MAX_MEMBERS`          | no            | `6`          | Members per group, creator included                                                               |
@@ -39,6 +41,30 @@ Set these in `.env.local` locally and as environment variables on Vercel.
 
 Atlas: allow connections from `0.0.0.0/0` under Network Access, because
 Vercel functions have no fixed IP.
+
+### Huawei Push Kit (EMUI phones without Google services)
+
+FCM needs Google Mobile Services, so Huawei phones without GMS use Huawei Push
+Kit instead. The app registers whichever token its phone can get, with
+`provider: "hms"`. In AppGallery Connect:
+
+1. Create (or select) the app with package name `com.geotracker`.
+2. Enable **Push Kit** under Grow → Push Kit, and create a server credential
+   (OAuth 2.0 client) to get the app ID and app secret. Set them as
+   `HUAWEI_APP_ID` and `HUAWEI_APP_SECRET`.
+3. Download `agconnect-services.json` (Project settings → General information)
+   and place it at `android/app/agconnect-services.json` in the app repo.
+4. Add the release signing certificate fingerprint under Project settings →
+   General information so the phone can obtain an HMS token.
+5. Rebuild and install the app. The app requests its HMS token with the app ID
+   from `agconnect-services.json`; if the file is missing the app still builds
+   and falls back to FCM.
+
+Devices with Google Play services keep using FCM; Huawei devices without GMS
+register an HMS token. Both providers are tried per target and recorded in the
+trigger log (`provider` field on each target). Without the corresponding
+environment variables, pushes for that provider are skipped with
+`FCM_NOT_CONFIGURED` / `HMS_NOT_CONFIGURED` and the other provider still works.
 
 ## Sessions
 
@@ -76,7 +102,7 @@ login calls.
 | `PUT /api/me/avatar`            | `{ contentType, base64 }`    | Set profile photo (about 150 KB max)              |
 | `DELETE /api/me/avatar`         | –                            | Remove profile photo                              |
 | `PUT /api/me/preferences`       | any of the preference fields | Update sharing preferences                        |
-| `PUT /api/me/fcm-token`         | `{ token }`                  | Register the device for push                      |
+| `PUT /api/me/fcm-token`         | `{ token, provider? }`       | Register the device for push (`provider`: `fcm` default, or `hms`) |
 | `POST /api/me/status`           | status fields                | Upload device status                              |
 | `GET /api/group`                | –                            | Group and members' latest status                  |
 | `POST /api/group/invite`        | –                            | Generate a 2-minute invite code                   |
@@ -168,7 +194,7 @@ Hidden fields arrive as `null`. A member always sees their own row in full.
 
 `users`: `phone` (unique), `name`, `avatar`, `groupId`,
 `session { jti, expiresAt, previousJti, previousValidUntil }`, `fcmToken`,
-`preferences`, `status`, `lastActiveAt`, `createdAt`, `updatedAt`.
+`hmsToken`, `preferences`, `status`, `lastActiveAt`, `createdAt`, `updatedAt`.
 
 `groups`: `slug` (unique), `creatorId`, `memberIds[]`,
 `invite { code, expiresAt }`, `lastLivePushAt`, `createdAt`.
@@ -189,9 +215,10 @@ ping.
 
 1. The viewer's app polls `GET /api/group` every second and calls
    `POST /api/group/presence` every 30 seconds.
-2. Inside each presence call the API sends a silent Firebase push,
-   `{ type: "STATUS_REQUEST", reason: "live" }`, to the other members, at most
-   once per `LIVE_PUSH_INTERVAL_SECONDS` per group.
+2. Inside each presence call the API sends a silent push (Firebase Cloud
+   Messaging on Google phones, Huawei Push Kit on Huawei phones without Google
+   services), `{ type: "STATUS_REQUEST", reason: "live" }`, to the other
+   members, at most once per `LIVE_PUSH_INTERVAL_SECONDS` per group.
 3. Each push starts or extends a 60-second live session on the receiving
    phone. If its app is closed, Android shows a "Sharing live location"
    notification while the session runs (a location foreground service).
