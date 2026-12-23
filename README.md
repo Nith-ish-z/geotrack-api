@@ -32,8 +32,8 @@ Set these in `.env.local` locally and as environment variables on Vercel.
 | `JWT_EXPIRES_DAYS`           | no            | `7`          | Token lifetime                                                                                    |
 | `JWT_RENEW_GRACE_DAYS`       | no            | `30`         | How long after expiry a token can still be renewed                                                |
 | `FIREBASE_SERVICE_ACCOUNT`   | for live push | –            | Service account JSON (one line or base64); sends live-status pushes to phones with Google Play services (FCM) |
-| `HUAWEI_APP_ID`              | for HMS push  | –            | AppGallery Connect app ID (client ID); sends live-status pushes to Huawei phones without Google services (HMS Push Kit) |
-| `HUAWEI_APP_SECRET`          | for HMS push  | –            | AppGallery Connect app secret (client secret); paired with `HUAWEI_APP_ID` |
+| `HUAWEI_APP_ID`              | for HMS push  | –            | AppGallery Connect **App ID** (Project settings → General information → App information); sends live-status pushes to Huawei phones without Google services (HMS Push Kit) |
+| `HUAWEI_APP_SECRET`          | for HMS push  | –            | AppGallery Connect **App secret** from the same App information section; paired with `HUAWEI_APP_ID` |
 | `STATIC_OTP`                 | no            | `1101`       | The login code every phone number accepts until an SMS provider is added                          |
 | `INVITE_CODE_TTL_SECONDS`    | no            | `120`        | Invite code lifetime                                                                              |
 | `GROUP_MAX_MEMBERS`          | no            | `6`          | Members per group, creator included                                                               |
@@ -49,9 +49,11 @@ Kit instead. The app registers whichever token its phone can get, with
 `provider: "hms"`. In AppGallery Connect:
 
 1. Create (or select) the app with package name `com.geotracker`.
-2. Enable **Push Kit** under Grow → Push Kit, and create a server credential
-   (OAuth 2.0 client) to get the app ID and app secret. Set them as
-   `HUAWEI_APP_ID` and `HUAWEI_APP_SECRET`.
+2. Enable **Push Kit** under Grow → Push Kit. Under **Project settings →
+   General information → App information**, copy the **App ID** and **App
+   secret** (not the `client_id`/`client_secret` pair from
+   `agconnect-services.json`) and set them as `HUAWEI_APP_ID` and
+   `HUAWEI_APP_SECRET`.
 3. Download `agconnect-services.json` (Project settings → General information)
    and place it at `android/app/agconnect-services.json` in the app repo.
 4. Add the release signing certificate fingerprint under Project settings →

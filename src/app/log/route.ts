@@ -37,8 +37,18 @@ export async function GET(request: Request) {
       triggerer_name: string;
       reached: string[];
       responded: boolean;
+      targets:
+        | {
+            name: string;
+            provider?: string;
+            accepted: boolean;
+            errorCode: string | null;
+            respondedAt: string | null;
+          }[]
+        | null;
     }>(
-      `SELECT requested_at, triggerer_name, reached, responded FROM trigger_logs
+      `SELECT requested_at, triggerer_name, reached, responded, targets
+         FROM trigger_logs
         ORDER BY requested_at DESC, id DESC
         LIMIT $1`,
       [limit],
@@ -54,10 +64,39 @@ export async function GET(request: Request) {
       }),
     );
     if (url.searchParams.get('format') === 'json') {
-      return NextResponse.json(
-        { count: lines.length, lines },
-        { headers: { 'cache-control': 'no-store' } },
-      );
+      const body: {
+        count: number;
+        lines: string[];
+        entries?: {
+          requestedAt: Date;
+          triggerer: string;
+          responded: boolean;
+          targets: {
+            name: string;
+            provider?: string;
+            accepted: boolean;
+            errorCode: string | null;
+            respondedAt: string | null;
+          }[];
+        }[];
+      } = { count: lines.length, lines };
+      if (url.searchParams.get('details') === '1') {
+        body.entries = rows.map(row => ({
+          requestedAt: row.requested_at,
+          triggerer: row.triggerer_name,
+          responded: row.responded,
+          targets: (row.targets ?? []).map(target => ({
+            name: target.name,
+            provider: target.provider,
+            accepted: target.accepted,
+            errorCode: target.errorCode,
+            respondedAt: target.respondedAt,
+          })),
+        }));
+      }
+      return NextResponse.json(body, {
+        headers: { 'cache-control': 'no-store' },
+      });
     }
     return plain(
       lines.length > 0 ? `${lines.join('\n')}\n` : '(no triggers yet)\n',
